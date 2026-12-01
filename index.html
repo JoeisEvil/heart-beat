@@ -13,7 +13,7 @@
   #ctl { position: fixed; bottom: 12px; left: 14px; }
   #ctl label { display: flex; gap: 8px; align-items: center; }
   #ctl button { font: inherit; background: none; border: 0; padding: 0; color: #999; cursor: pointer; }
-  #ctl button:hover, #ctl #view { color: #000; }
+  #ctl button:hover { color: #000; }
   input[type=range] { -webkit-appearance: none; appearance: none; width: 100px; height: 1px; background: #ccc; outline: none; margin: 0; }
   input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 7px; height: 7px; border-radius: 50%; background: #000; }
   .panel { position: fixed; top: 12px; right: 44px; display: grid; grid-template-columns: auto 100px 44px; gap: 2px 10px; align-items: center; color: #999; background: #fff; border: 1px solid #000; padding: 8px 10px; }
@@ -29,16 +29,11 @@
 <body>
 <canvas id="c"></canvas>
 <div id="help"></div>
-<div id="fx" class="panel" hidden><div class="grp" id="fxTitle"></div></div>
 <div id="nodePanel" class="panel" hidden><div class="grp">node</div></div>
 <div id="heartPanel" class="panel" hidden><div class="grp" id="heartTitle"></div></div>
 <div id="edgePanel" class="panel" hidden><div class="grp">path</div></div>
 <div id="ctl">
-  <button id="view"></button>
   <label>bpm <input id="bpm" type="range" min="60" max="180" value="92"><output id="bpmOut">92</output></label>
-  <span class="set" id="shapeCtl">
-    <button id="clear">clear</button>
-  </span>
   <span class="set" id="rhythmCtl">
     <label>vol <input id="rvol" type="range" min="-30" max="6" step="0.5" value="-4"></label>
     <button id="addHeart">+ heart</button>
@@ -64,156 +59,10 @@ function resize() {
 addEventListener('resize', resize);
 resize();
 
-// ---- scale: A natural minor, A2..A5 ----
-const DEGREES = [0, 2, 3, 5, 7, 8, 10];
-const RANGE = 22;
-const midiAt = (i, base) => base + 12 * Math.floor(i / 7) + DEGREES[i % 7];
-const NOTES = Array.from({ length: RANGE }, (_, i) => Tone.Frequency(midiAt(i, 45), 'midi').toNote());
-const PERC  = Array.from({ length: RANGE }, (_, i) => Tone.Frequency(midiAt(i, 33), 'midi').toNote());
-const noteIndex = y => Math.max(0, Math.min(RANGE - 1, Math.floor((1 - y / H) * RANGE)));
-const snapY = y => H * (1 - (noteIndex(y) + 0.5) / RANGE);
-
-// ---- beat grid ----
-const PX_PER_BEAT = 60;
-const beatsOf = len => Math.max(1, Math.round(len / PX_PER_BEAT));
-const nowBeats = () => Tone.Transport.ticks / Tone.Transport.PPQ;
-const heardBeats = () => Tone.Transport.getTicksAtTime(Tone.immediate()) / Tone.Transport.PPQ;
-
-// ---- audio ----
 const master = new Tone.Limiter(-2).toDestination();
 const reverb = new Tone.Reverb({ decay: 9, wet: 0.55 }).connect(master);
-const delay  = new Tone.FeedbackDelay({ delayTime: 0.375, feedback: 0.4, wet: 0.35 }).connect(reverb);
-const perc = new Tone.MembraneSynth({
-  pitchDecay: 0.03, octaves: 3,
-  envelope: { attack: 0.001, decay: 0.22, sustain: 0, release: 0.1 },
-  volume: -10,
-}).connect(delay);
-
-const OSC = ['sine', 'triangle', 'fatsine', 'fattriangle'];
-let voiceCount = 0;
-function makeVoice() {
-  const channel = new Tone.Channel().connect(reverb);
-  const delay = new Tone.FeedbackDelay({ delayTime: 0.375, feedback: 0.35, wet: 0 }).connect(channel);
-  const chorus = new Tone.Chorus({ frequency: 1.5, delayTime: 3.5, depth: 0.7, wet: 0 }).connect(delay);
-  chorus.start();
-  const synth = new Tone.PolySynth(Tone.Synth, {
-    oscillator: { type: OSC[voiceCount++ % OSC.length], spread: 12 },
-    envelope: { attack: 0.6, decay: 0.4, sustain: 0.7, release: 3 },
-  }).connect(chorus);
-  synth.volume.value = -18;
-  return { synth, chorus, delay, channel };
-}
-
-let audioReady = false;
-let lastPerc = 0;
-function hit(y) {
-  const t = Math.max(Tone.now(), lastPerc + 0.012);
-  lastPerc = t;
-  perc.triggerAttackRelease(PERC[noteIndex(y)], '16n', t);
-}
-
-// ---- state ----
-const polys = [];
-let draft = [];
-let mouse = null;
-let paused = false;
-let pulses = [];
-let vdrag = null, suppressClick = false;
-let view = 'shapes';
-
+let audioReady = false, paused = false, mouse = null;
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-
-function rebuild(p) {
-  const n = p.pts.length;
-  p.beats = p.pts.map((v, i) => beatsOf(dist(v, p.pts[(i + 1) % n])));
-  p.cumB = [0];
-  for (let i = 1; i < n; i++) p.cumB.push(p.cumB[i - 1] + p.beats[i - 1]);
-  p.T = p.cumB[n - 1] + p.beats[n - 1];
-  p.prevB = null;
-}
-
-function makePoly(pts) {
-  const p = { pts, startBeat: Math.ceil(nowBeats()), ...makeVoice() };
-  rebuild(p);
-  return p;
-}
-
-function inside(pt, pts) {
-  let c = false;
-  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-    const a = pts[i], b = pts[j];
-    if ((a.y > pt.y) !== (b.y > pt.y) && pt.x < (b.x - a.x) * (pt.y - a.y) / (b.y - a.y) + a.x) c = !c;
-  }
-  return c;
-}
-
-function pointAt(p, b) {
-  const n = p.pts.length;
-  b = ((b % p.T) + p.T) % p.T;
-  let i = n - 1;
-  for (let k = 0; k < n - 1; k++) if (b < p.cumB[k + 1]) { i = k; break; }
-  const a = p.pts[i], c = p.pts[(i + 1) % n];
-  const t = (b - p.cumB[i]) / p.beats[i];
-  return { x: a.x + (c.x - a.x) * t, y: a.y + (c.y - a.y) * t };
-}
-
-function segIntersect(a, b, c, d) {
-  const r = { x: b.x - a.x, y: b.y - a.y }, s = { x: d.x - c.x, y: d.y - c.y };
-  const den = r.x * s.y - r.y * s.x;
-  if (Math.abs(den) < 1e-9) return null;
-  const qp = { x: c.x - a.x, y: c.y - a.y };
-  const t = (qp.x * s.y - qp.y * s.x) / den;
-  const u = (qp.x * r.y - qp.y * r.x) / den;
-  if (t <= 0 || t > 1 || u < 0 || u > 1) return null;
-  return { x: a.x + r.x * t, y: a.y + r.y * t };
-}
-
-function triggerNote(p, i, time) {
-  const v = p.pts[i];
-  const dur = p.beats[i] * 60 / Tone.Transport.bpm.value;
-  p.synth.triggerAttackRelease(NOTES[noteIndex(v.y)], dur, time);
-  Tone.Draw.schedule(() => pulses.push({ x: v.x, y: v.y, t: performance.now(), kind: 'note' }), time);
-}
-
-Tone.Transport.scheduleRepeat(time => {
-  const beat = Math.round(Tone.Transport.getTicksAtTime(time) / Tone.Transport.PPQ);
-  polys.forEach(p => {
-    const local = beat - p.startBeat;
-    if (local < 0) return;
-    const i = p.cumB.indexOf(local % p.T);
-    if (i >= 0) triggerNote(p, i, time);
-  });
-}, '4n');
-
-function advance(p, now) {
-  const b1 = nowBeats() - p.startBeat;
-  const b0 = p.prevB ?? b1;
-  p.prevB = b1;
-  if (b1 <= b0 || b0 < 0) return;
-  const path = [pointAt(p, b0)];
-  const events = [];
-  p.cumB.forEach((c, i) => {
-    let cc = c + Math.ceil((b0 - c) / p.T) * p.T;
-    if (cc <= b0) cc += p.T;
-    while (cc <= b1) { events.push({ c: cc, i }); cc += p.T; }
-  });
-  events.sort((a, b) => a.c - b.c);
-  events.forEach(e => path.push(p.pts[e.i]));
-  path.push(pointAt(p, b1));
-
-  for (let k = 0; k < path.length - 1; k++) {
-    const a = path[k], b = path[k + 1];
-    if (a.x === b.x && a.y === b.y) continue;
-    polys.forEach(q => {
-      if (q === p) return;
-      const n = q.pts.length;
-      for (let j = 0; j < n; j++) {
-        const x = segIntersect(a, b, q.pts[j], q.pts[(j + 1) % n]);
-        if (x) { hit(x.y); pulses.push({ x: x.x, y: x.y, t: now, kind: 'hit' }); }
-      }
-    });
-  }
-}
 
 // ---- rhythm: hearts ----
 const SLICES = 16;
@@ -308,7 +157,6 @@ async function loadSample(file, h) {
   } catch (err) {
     h.name = '(decode failed)';
   }
-  if (view !== 'rhythm') setView('rhythm');
   selectR('node', h);
 }
 
@@ -337,12 +185,11 @@ addEventListener('drop', e => {
   const file = e.dataTransfer.files[0];
   if (!file) return;
   const pt = { x: e.clientX, y: e.clientY };
-  const hitNode = view === 'rhythm' && nodeAt(pt);
+  const hitNode = nodeAt(pt);
   if (hitNode) return loadSample(file, hitNode.owner);
   const empty = hearts.find(h => !h.buf);
   if (empty) return loadSample(file, empty);
-  const p = view === 'rhythm' ? pt : freeSpot();
-  loadSample(file, makeHeart(p.x, p.y));
+  loadSample(file, makeHeart(pt.x, pt.y));
 });
 
 const radius = n => n.heart ? HEART_R : NODE_R;
@@ -431,19 +278,6 @@ function buildPanel(el, spec, target) {
 }
 
 const sig = f => ({ get: p => f(p).value, set: (p, v) => f(p).rampTo(v, 0.05) });
-const FX = [
-  { group: 'chorus' },
-  { label: 'mix',   min: 0,   max: 1,   step: 0.01, fmt: pct, ...sig(p => p.chorus.wet) },
-  { label: 'depth', min: 0,   max: 1,   step: 0.01, fmt: pct, get: p => p.chorus.depth, set: (p, v) => { p.chorus.depth = v; } },
-  { label: 'rate',  min: 0.1, max: 8,   step: 0.1,  fmt: v => v.toFixed(1) + 'Hz', ...sig(p => p.chorus.frequency) },
-  { group: 'delay' },
-  { label: 'mix',   min: 0,    max: 1,   step: 0.01,  fmt: pct, ...sig(p => p.delay.wet) },
-  { label: 'time',  min: 0.05, max: 1.5, step: 0.005, fmt: v => Math.round(v * 1000) + 'ms', ...sig(p => p.delay.delayTime) },
-  { label: 'fdbk',  min: 0,    max: 0.9, step: 0.01,  fmt: pct, ...sig(p => p.delay.feedback) },
-  { group: 'channel' },
-  { label: 'vol',   min: -40, max: 6, step: 0.5,  fmt: v => v + 'dB', ...sig(p => p.channel.volume) },
-  { label: 'pan',   min: -1,  max: 1, step: 0.01, fmt: v => v.toFixed(2), ...sig(p => p.channel.pan) },
-];
 const NODE_FX = [
   { label: 'slice', min: 1,    max: SLICES, step: 1,    fmt: v => v, get: n => n.slice + 1, set: (n, v) => { n.slice = v - 1; } },
   { label: 'gate',  min: 0.05, max: 1,      step: 0.01, fmt: pct,    get: n => n.gate,      set: (n, v) => { n.gate = v; } },
@@ -459,26 +293,14 @@ const EDGE_FX = [
   { label: 'chance', min: 0, max: 1, step: 0.01, fmt: pct, get: e => e.chance, set: (e, v) => { e.chance = v; } },
 ];
 
-const fxEl = document.getElementById('fx');
-const fxTitle = document.getElementById('fxTitle');
 const nodePanel = document.getElementById('nodePanel');
 const heartPanel = document.getElementById('heartPanel');
 const heartTitle = document.getElementById('heartTitle');
 const edgePanel = document.getElementById('edgePanel');
-let selected = null;
 
-const refreshFx = buildPanel(fxEl, FX, () => selected);
 const refreshNode = buildPanel(nodePanel, NODE_FX, () => rsel?.kind === 'node' && rsel.item);
 const refreshHeart = buildPanel(heartPanel, HEART_FX, () => rsel?.kind === 'node' && rsel.item);
 const refreshEdge = buildPanel(edgePanel, EDGE_FX, () => rsel?.kind === 'edge' && rsel.item);
-
-function select(p) {
-  selected = p;
-  fxEl.hidden = !p;
-  if (!p) return;
-  fxTitle.textContent = `shape ${polys.indexOf(p) + 1}`;
-  refreshFx(p);
-}
 
 function selectR(kind, item) {
   rsel = kind ? { kind, item } : null;
@@ -491,18 +313,7 @@ function selectR(kind, item) {
   if (kind === 'edge') refreshEdge(item);
 }
 
-// ---- views ----
-const HELP = {
-  shapes: `a minor
-click              place point
-click first point  close shape
-drag a point       move it
-enter / esc        close / cancel
-backspace          undo
-space              pause
-shift-click shape  effects
-tab                rhythm view`,
-  rhythm: `rhythm
+document.getElementById('help').textContent = `rhythm
 drag from node     grow tendril / connect
 option-drag node   move
 click node / path  edit
@@ -511,25 +322,7 @@ backspace          delete selected
 space              pause
 + heart            new heart (own sample)
 drop on a node     load sample into its heart
-drop elsewhere     new heart with sample
-tab                shapes view`,
-};
-const helpEl = document.getElementById('help');
-const viewBtn = document.getElementById('view');
-const shapeCtl = document.getElementById('shapeCtl');
-const rhythmCtl = document.getElementById('rhythmCtl');
-
-function setView(v) {
-  view = v;
-  select(null); selectR(null); draft = []; rdrag = null; vdrag = null;
-  canvas.style.cursor = 'crosshair';
-  helpEl.textContent = HELP[v];
-  shapeCtl.hidden = v !== 'shapes';
-  rhythmCtl.hidden = v !== 'rhythm';
-  viewBtn.textContent = v === 'shapes' ? 'rhythm →' : '← shapes';
-}
-setView('shapes');
-viewBtn.addEventListener('click', () => { viewBtn.blur(); setView(view === 'shapes' ? 'rhythm' : 'shapes'); });
+drop elsewhere     new heart with sample`;
 
 // ---- input ----
 const start = document.getElementById('start');
@@ -543,41 +336,13 @@ start.addEventListener('click', async () => {
 canvas.addEventListener('mousemove', e => {
   mouse = { x: e.clientX, y: e.clientY };
   if (rdrag?.move) { rdrag.move.x = mouse.x + rdrag.dx; rdrag.move.y = mouse.y + rdrag.dy; }
-  if (vdrag) {
-    if (!vdrag.moved && dist(mouse, vdrag.start) > 3) vdrag.moved = true;
-    if (vdrag.moved) { vdrag.p.pts[vdrag.i] = { x: mouse.x, y: snapY(mouse.y) }; rebuild(vdrag.p); }
-  }
-  if (view === 'shapes') canvas.style.cursor = vdrag?.moved ? 'grabbing' : vertexAt(mouse) ? 'grab' : 'crosshair';
 });
 
-function vertexAt(pt) {
-  for (let k = polys.length - 1; k >= 0; k--) {
-    const i = polys[k].pts.findIndex(v => dist(v, pt) < 7);
-    if (i >= 0) return { p: polys[k], i };
-  }
-  return null;
-}
 canvas.addEventListener('mouseleave', () => { mouse = null; });
-
-canvas.addEventListener('click', e => {
-  if (!audioReady || view !== 'shapes') return;
-  if (suppressClick) { suppressClick = false; return; }
-  const raw = { x: e.clientX, y: e.clientY };
-  if (e.shiftKey) return select([...polys].reverse().find(q => inside(raw, q.pts)) || null);
-  if (draft.length >= 3 && dist(raw, draft[0]) < 12) return closeDraft();
-  const p = { x: raw.x, y: snapY(raw.y) };
-  if (draft.length && dist(p, draft[draft.length - 1]) < 4) return;
-  draft.push(p);
-});
 
 canvas.addEventListener('mousedown', e => {
   if (!audioReady) return;
   const pt = { x: e.clientX, y: e.clientY };
-  if (view === 'shapes') {
-    const v = !e.shiftKey && vertexAt(pt);
-    if (v) vdrag = { ...v, start: pt, moved: false };
-    return;
-  }
   const s = strip();
   if ((activeHeart() || hearts[0]).buf && pt.x >= s.x && pt.x <= s.x + s.w && pt.y >= s.y && pt.y <= s.y + s.h) {
     if (rsel?.kind === 'node') {
@@ -597,8 +362,6 @@ canvas.addEventListener('mousedown', e => {
 });
 
 addEventListener('mouseup', e => {
-  if (vdrag?.moved) suppressClick = true;
-  vdrag = null;
   const d = rdrag;
   rdrag = null;
   if (!d?.from) return;
@@ -613,113 +376,21 @@ addEventListener('mouseup', e => {
   if (hitNode) selectR('edge', edge); else selectR('node', target);
 });
 
-function closeDraft() {
-  if (draft.length < 3) return;
-  polys.push(makePoly(draft));
-  draft = [];
-}
-
-function removePoly(p) {
-  if (p === selected) select(null);
-  p.synth.releaseAll();
-  setTimeout(() => [p.synth, p.chorus, p.delay, p.channel].forEach(n => n.dispose()), 8000);
-}
-
 addEventListener('keydown', e => {
-  if (e.key === 'Tab') { e.preventDefault(); setView(view === 'shapes' ? 'rhythm' : 'shapes'); }
-  else if (e.key === ' ') {
+  if (e.key === ' ') {
     e.preventDefault();
     paused = !paused;
     if (audioReady) paused ? Tone.Transport.pause() : Tone.Transport.start();
   }
-  else if (view === 'rhythm') {
-    if (e.key === 'Escape') selectR(null);
-    else if (e.key === 'Backspace') { e.preventDefault(); deleteR(); }
-  }
-  else if (e.key === 'Escape') { if (draft.length) draft = []; else select(null); }
-  else if (e.key === 'Enter') closeDraft();
-  else if (e.key === 'Backspace') { e.preventDefault(); if (draft.length) draft.pop(); else if (polys.length) removePoly(polys.pop()); }
+  else if (e.key === 'Escape') selectR(null);
+  else if (e.key === 'Backspace') { e.preventDefault(); deleteR(); }
 });
 
-document.getElementById('clear').addEventListener('click', () => { polys.splice(0).forEach(removePoly); draft = []; });
 document.getElementById('bpm').addEventListener('input', e => {
   Tone.Transport.bpm.value = +e.target.value;
   document.getElementById('bpmOut').textContent = e.target.value;
 });
 document.getElementById('rvol').addEventListener('input', e => { rhythmVol.volume.rampTo(+e.target.value, 0.05); });
-
-// ---- draw: shapes ----
-function draw(now) {
-  ctx.clearRect(0, 0, W, H);
-
-  ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.font = '9px ui-monospace, Menlo, monospace';
-  for (let i = 0; i < RANGE; i++) {
-    const y = H * (1 - i / RANGE);
-    if (i > 0) { ctx.strokeStyle = i % 7 === 0 ? '#e4e4e4' : '#f2f2f2'; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
-    ctx.fillStyle = i % 7 === 0 ? '#bbb' : '#ddd';
-    ctx.fillText(NOTES[i], W - 10, H * (1 - (i + 0.5) / RANGE));
-  }
-
-  ctx.lineJoin = 'round';
-  polys.forEach(p => {
-    const sel = p === selected;
-    ctx.beginPath();
-    p.pts.forEach((v, i) => i ? ctx.lineTo(v.x, v.y) : ctx.moveTo(v.x, v.y));
-    ctx.closePath();
-    ctx.fillStyle = sel ? 'rgba(0,0,0,0.09)' : 'rgba(0,0,0,0.035)'; ctx.fill();
-    ctx.lineWidth = sel ? 2 : 1;
-    ctx.strokeStyle = '#000'; ctx.stroke();
-    ctx.fillStyle = '#000';
-    p.pts.forEach(v => { ctx.beginPath(); ctx.arc(v.x, v.y, 2.5, 0, Math.PI * 2); ctx.fill(); });
-  });
-
-  ctx.textAlign = 'center'; ctx.fillStyle = '#999';
-  polys.forEach(p => p.pts.forEach((v, i) => beatLabel(v, p.pts[(i + 1) % p.pts.length], p.beats[i])));
-  draft.forEach((v, i) => i && beatLabel(draft[i - 1], v, beatsOf(dist(draft[i - 1], v))));
-
-  ctx.lineWidth = 1;
-  if (draft.length) {
-    ctx.strokeStyle = '#000';
-    ctx.beginPath();
-    draft.forEach((v, i) => i ? ctx.lineTo(v.x, v.y) : ctx.moveTo(v.x, v.y));
-    ctx.stroke();
-    if (mouse) {
-      const near = draft.length >= 3 && dist(mouse, draft[0]) < 12;
-      const target = near ? draft[0] : { x: mouse.x, y: snapY(mouse.y) };
-      const lastPt = draft[draft.length - 1];
-      ctx.setLineDash([3, 4]); ctx.strokeStyle = '#999';
-      ctx.beginPath(); ctx.moveTo(lastPt.x, lastPt.y); ctx.lineTo(target.x, target.y); ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = '#999';
-      beatLabel(lastPt, target, beatsOf(dist(lastPt, target)));
-      if (near) { ctx.strokeStyle = '#000'; ctx.beginPath(); ctx.arc(draft[0].x, draft[0].y, 7, 0, Math.PI * 2); ctx.stroke(); }
-      else { ctx.strokeStyle = '#999'; ctx.beginPath(); ctx.arc(target.x, target.y, 2.5, 0, Math.PI * 2); ctx.stroke(); }
-    }
-    ctx.fillStyle = '#000';
-    draft.forEach(v => { ctx.beginPath(); ctx.arc(v.x, v.y, 2.5, 0, Math.PI * 2); ctx.fill(); });
-  }
-
-  pulses.forEach(q => {
-    const life = q.kind === 'note' ? 900 : 450;
-    const a = (now - q.t) / life;
-    const r = q.kind === 'note' ? 4 + a * 26 : 2 + a * 12;
-    ctx.strokeStyle = `rgba(0,0,0,${(1 - a) * 0.5})`;
-    ctx.beginPath(); ctx.arc(q.x, q.y, r, 0, Math.PI * 2); ctx.stroke();
-  });
-
-  polys.forEach(p => {
-    const h = pointAt(p, heardBeats() - p.startBeat);
-    ctx.beginPath(); ctx.arc(h.x, h.y, 4, 0, Math.PI * 2);
-    ctx.fillStyle = '#fff'; ctx.fill();
-    ctx.beginPath(); ctx.arc(h.x, h.y, 3, 0, Math.PI * 2);
-    ctx.fillStyle = '#000'; ctx.fill();
-  });
-}
-
-function beatLabel(a, b, n) {
-  const dx = b.x - a.x, dy = b.y - a.y, L = Math.hypot(dx, dy) || 1;
-  ctx.fillText(n, (a.x + b.x) / 2 - dy / L * 10, (a.y + b.y) / 2 + dx / L * 10);
-}
 
 // ---- draw: rhythm ----
 function drawRhythm(now) {
@@ -810,10 +481,8 @@ function drawRhythm(now) {
 }
 
 function frame(now) {
-  if (!paused && audioReady) polys.forEach(p => advance(p, now));
-  pulses = pulses.filter(q => now - q.t < (q.kind === 'note' ? 900 : 450));
   rpulses = rpulses.filter(q => now - q.t < 500);
-  view === 'rhythm' ? drawRhythm(now) : draw(now);
+  drawRhythm(now);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
