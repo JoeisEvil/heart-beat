@@ -1,0 +1,822 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Heart Beat</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #fff; color: #000; font: 11px/1.6 ui-monospace, Menlo, monospace; overflow: hidden; }
+  [hidden] { display: none !important; }
+  canvas { display: block; cursor: crosshair; }
+  #help { position: fixed; top: 12px; left: 14px; color: #999; pointer-events: none; white-space: pre; }
+  #ctl, #ctl .set { display: flex; gap: 16px; align-items: center; color: #999; }
+  #ctl { position: fixed; bottom: 12px; left: 14px; }
+  #ctl label { display: flex; gap: 8px; align-items: center; }
+  #ctl button { font: inherit; background: none; border: 0; padding: 0; color: #999; cursor: pointer; }
+  #ctl button:hover, #ctl #view { color: #000; }
+  input[type=range] { -webkit-appearance: none; appearance: none; width: 100px; height: 1px; background: #ccc; outline: none; margin: 0; }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 7px; height: 7px; border-radius: 50%; background: #000; }
+  .panel { position: fixed; top: 12px; right: 44px; display: grid; grid-template-columns: auto 100px 44px; gap: 2px 10px; align-items: center; color: #999; background: #fff; border: 1px solid #000; padding: 8px 10px; }
+  .panel label { display: contents; }
+  .panel .grp { grid-column: 1 / -1; color: #000; margin-top: 6px; }
+  .panel .grp:first-child { margin-top: 0; }
+  .panel output { text-align: right; color: #000; }
+  .panel .row { display: contents; }
+  .panel button { grid-column: span 2; text-align: left; font: inherit; background: none; border: 0; padding: 0; color: #000; cursor: pointer; text-decoration: underline; }
+  #start { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #fff; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="help"></div>
+<div id="fx" class="panel" hidden><div class="grp" id="fxTitle"></div></div>
+<div id="nodePanel" class="panel" hidden><div class="grp">node</div></div>
+<div id="heartPanel" class="panel" hidden><div class="grp" id="heartTitle"></div></div>
+<div id="edgePanel" class="panel" hidden><div class="grp">path</div></div>
+<div id="ctl">
+  <button id="view"></button>
+  <label>bpm <input id="bpm" type="range" min="60" max="180" value="92"><output id="bpmOut">92</output></label>
+  <span class="set" id="shapeCtl">
+    <button id="clear">clear</button>
+  </span>
+  <span class="set" id="rhythmCtl">
+    <label>vol <input id="rvol" type="range" min="-30" max="6" step="0.5" value="-4"></label>
+    <button id="addHeart">+ heart</button>
+    <button id="stretch"></button>
+    <input id="file" type="file" accept="audio/*" hidden>
+  </span>
+</div>
+<div id="start">click to begin</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0;
+
+function resize() {
+  const d = window.devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  canvas.width = W * d; canvas.height = H * d;
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+}
+addEventListener('resize', resize);
+resize();
+
+// ---- scale: A natural minor, A2..A5 ----
+const DEGREES = [0, 2, 3, 5, 7, 8, 10];
+const RANGE = 22;
+const midiAt = (i, base) => base + 12 * Math.floor(i / 7) + DEGREES[i % 7];
+const NOTES = Array.from({ length: RANGE }, (_, i) => Tone.Frequency(midiAt(i, 45), 'midi').toNote());
+const PERC  = Array.from({ length: RANGE }, (_, i) => Tone.Frequency(midiAt(i, 33), 'midi').toNote());
+const noteIndex = y => Math.max(0, Math.min(RANGE - 1, Math.floor((1 - y / H) * RANGE)));
+const snapY = y => H * (1 - (noteIndex(y) + 0.5) / RANGE);
+
+// ---- beat grid ----
+const PX_PER_BEAT = 60;
+const beatsOf = len => Math.max(1, Math.round(len / PX_PER_BEAT));
+const nowBeats = () => Tone.Transport.ticks / Tone.Transport.PPQ;
+const heardBeats = () => Tone.Transport.getTicksAtTime(Tone.immediate()) / Tone.Transport.PPQ;
+
+// ---- audio ----
+const master = new Tone.Limiter(-2).toDestination();
+const reverb = new Tone.Reverb({ decay: 9, wet: 0.55 }).connect(master);
+const delay  = new Tone.FeedbackDelay({ delayTime: 0.375, feedback: 0.4, wet: 0.35 }).connect(reverb);
+const perc = new Tone.MembraneSynth({
+  pitchDecay: 0.03, octaves: 3,
+  envelope: { attack: 0.001, decay: 0.22, sustain: 0, release: 0.1 },
+  volume: -10,
+}).connect(delay);
+
+const OSC = ['sine', 'triangle', 'fatsine', 'fattriangle'];
+let voiceCount = 0;
+function makeVoice() {
+  const channel = new Tone.Channel().connect(reverb);
+  const delay = new Tone.FeedbackDelay({ delayTime: 0.375, feedback: 0.35, wet: 0 }).connect(channel);
+  const chorus = new Tone.Chorus({ frequency: 1.5, delayTime: 3.5, depth: 0.7, wet: 0 }).connect(delay);
+  chorus.start();
+  const synth = new Tone.PolySynth(Tone.Synth, {
+    oscillator: { type: OSC[voiceCount++ % OSC.length], spread: 12 },
+    envelope: { attack: 0.6, decay: 0.4, sustain: 0.7, release: 3 },
+  }).connect(chorus);
+  synth.volume.value = -18;
+  return { synth, chorus, delay, channel };
+}
+
+let audioReady = false;
+let lastPerc = 0;
+function hit(y) {
+  const t = Math.max(Tone.now(), lastPerc + 0.012);
+  lastPerc = t;
+  perc.triggerAttackRelease(PERC[noteIndex(y)], '16n', t);
+}
+
+// ---- state ----
+const polys = [];
+let draft = [];
+let mouse = null;
+let paused = false;
+let pulses = [];
+let vdrag = null, suppressClick = false;
+let view = 'shapes';
+
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function rebuild(p) {
+  const n = p.pts.length;
+  p.beats = p.pts.map((v, i) => beatsOf(dist(v, p.pts[(i + 1) % n])));
+  p.cumB = [0];
+  for (let i = 1; i < n; i++) p.cumB.push(p.cumB[i - 1] + p.beats[i - 1]);
+  p.T = p.cumB[n - 1] + p.beats[n - 1];
+  p.prevB = null;
+}
+
+function makePoly(pts) {
+  const p = { pts, startBeat: Math.ceil(nowBeats()), ...makeVoice() };
+  rebuild(p);
+  return p;
+}
+
+function inside(pt, pts) {
+  let c = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const a = pts[i], b = pts[j];
+    if ((a.y > pt.y) !== (b.y > pt.y) && pt.x < (b.x - a.x) * (pt.y - a.y) / (b.y - a.y) + a.x) c = !c;
+  }
+  return c;
+}
+
+function pointAt(p, b) {
+  const n = p.pts.length;
+  b = ((b % p.T) + p.T) % p.T;
+  let i = n - 1;
+  for (let k = 0; k < n - 1; k++) if (b < p.cumB[k + 1]) { i = k; break; }
+  const a = p.pts[i], c = p.pts[(i + 1) % n];
+  const t = (b - p.cumB[i]) / p.beats[i];
+  return { x: a.x + (c.x - a.x) * t, y: a.y + (c.y - a.y) * t };
+}
+
+function segIntersect(a, b, c, d) {
+  const r = { x: b.x - a.x, y: b.y - a.y }, s = { x: d.x - c.x, y: d.y - c.y };
+  const den = r.x * s.y - r.y * s.x;
+  if (Math.abs(den) < 1e-9) return null;
+  const qp = { x: c.x - a.x, y: c.y - a.y };
+  const t = (qp.x * s.y - qp.y * s.x) / den;
+  const u = (qp.x * r.y - qp.y * r.x) / den;
+  if (t <= 0 || t > 1 || u < 0 || u > 1) return null;
+  return { x: a.x + r.x * t, y: a.y + r.y * t };
+}
+
+function triggerNote(p, i, time) {
+  const v = p.pts[i];
+  const dur = p.beats[i] * 60 / Tone.Transport.bpm.value;
+  p.synth.triggerAttackRelease(NOTES[noteIndex(v.y)], dur, time);
+  Tone.Draw.schedule(() => pulses.push({ x: v.x, y: v.y, t: performance.now(), kind: 'note' }), time);
+}
+
+Tone.Transport.scheduleRepeat(time => {
+  const beat = Math.round(Tone.Transport.getTicksAtTime(time) / Tone.Transport.PPQ);
+  polys.forEach(p => {
+    const local = beat - p.startBeat;
+    if (local < 0) return;
+    const i = p.cumB.indexOf(local % p.T);
+    if (i >= 0) triggerNote(p, i, time);
+  });
+}, '4n');
+
+function advance(p, now) {
+  const b1 = nowBeats() - p.startBeat;
+  const b0 = p.prevB ?? b1;
+  p.prevB = b1;
+  if (b1 <= b0 || b0 < 0) return;
+  const path = [pointAt(p, b0)];
+  const events = [];
+  p.cumB.forEach((c, i) => {
+    let cc = c + Math.ceil((b0 - c) / p.T) * p.T;
+    if (cc <= b0) cc += p.T;
+    while (cc <= b1) { events.push({ c: cc, i }); cc += p.T; }
+  });
+  events.sort((a, b) => a.c - b.c);
+  events.forEach(e => path.push(p.pts[e.i]));
+  path.push(pointAt(p, b1));
+
+  for (let k = 0; k < path.length - 1; k++) {
+    const a = path[k], b = path[k + 1];
+    if (a.x === b.x && a.y === b.y) continue;
+    polys.forEach(q => {
+      if (q === p) return;
+      const n = q.pts.length;
+      for (let j = 0; j < n; j++) {
+        const x = segIntersect(a, b, q.pts[j], q.pts[(j + 1) % n]);
+        if (x) { hit(x.y); pulses.push({ x: x.x, y: x.y, t: now, kind: 'hit' }); }
+      }
+    });
+  }
+}
+
+// ---- rhythm: hearts ----
+const SLICES = 16;
+const NODE_R = 14, HEART_R = 20;
+const rhythmVol = new Tone.Volume(-4).connect(master);
+rhythmVol.connect(new Tone.Gain(0.15).connect(reverb));
+const GRAIN = { grainSize: 0.06, overlap: 0.02 };
+let stretch = 'pitch';
+const STRETCH = ['off', 'pitch', 'grain'];
+const sampleBpm = h => h.bars * 4 * 60 / h.buf.duration;
+const tempoRate = h => stretch === 'off' ? 1 : Math.max(0.25, Math.min(4, Tone.Transport.bpm.value / sampleBpm(h)));
+
+const hearts = [];
+const graph = { nodes: [], edges: [] };
+let rpulses = [];
+let rsel = null, rdrag = null;
+
+function makeHeart(x, y) {
+  const vol = new Tone.Volume(0).connect(rhythmVol);
+  const h = {
+    x, y, slice: 0, gate: 1, full: false, heart: true,
+    buf: null, peaks: [], name: '', bars: 1, vol,
+    grainGated: new Tone.GrainPlayer(GRAIN).connect(vol),
+    grainPool: Array.from({ length: 6 }, () => new Tone.GrainPlayer(GRAIN).connect(vol)),
+    grainNext: 0, lastGated: null, playing: null,
+  };
+  h.owner = h;
+  h.cur = h;
+  hearts.push(h);
+  graph.nodes.push(h);
+  return h;
+}
+makeHeart(W / 2, H * 0.42);
+
+const freeSpot = () => ({ x: W * (0.2 + 0.6 * Math.random()), y: H * (0.15 + 0.5 * Math.random()) });
+const activeHeart = () => rsel ? (rsel.kind === 'edge' ? rsel.item.a.owner : rsel.item.owner) : null;
+
+function playSlice(h, n, time) {
+  const len = h.buf.duration / SLICES;
+  const rate = tempoRate(h);
+  const wall = len / rate * (n.full ? 1 : n.gate);
+  const offset = n.slice * len;
+  if (stretch === 'grain') {
+    const gp = n.full ? h.grainPool[h.grainNext++ % h.grainPool.length] : h.grainGated;
+    gp.playbackRate = rate;
+    gp.start(time, offset, wall);
+    return;
+  }
+  const src = new Tone.ToneBufferSource({ url: h.buf, playbackRate: rate, fadeIn: 0.003, fadeOut: 0.008 }).connect(h.vol);
+  src.onended = () => { if (h.lastGated === src) h.lastGated = null; src.dispose(); };
+  src.start(time, offset);
+  src.stop(time + wall);
+  src.endAt = time + wall;
+  if (!n.full) {
+    if (h.lastGated && h.lastGated.endAt > time) h.lastGated.stop(time);
+    h.lastGated = src;
+  }
+}
+
+Tone.Transport.bpm.value = 92;
+Tone.Transport.scheduleRepeat(time => {
+  hearts.forEach(h => {
+    const n = h.cur;
+    if (h.buf) playSlice(h, n, time);
+    Tone.Draw.schedule(() => { h.playing = n; rpulses.push({ n, t: performance.now() }); }, time);
+    const out = graph.edges.filter(e => e.a === n && Math.random() < e.chance);
+    h.cur = out.length ? out[Math.floor(Math.random() * out.length)].b : h;
+  });
+}, '16n');
+
+function computePeaks(audio, n = 1000) {
+  const d = audio.getChannelData(0), step = Math.max(1, Math.floor(d.length / n));
+  return Array.from({ length: Math.ceil(d.length / step) }, (_, i) => {
+    let m = 0;
+    for (let j = i * step, e = Math.min(d.length, j + step); j < e; j++) m = Math.max(m, Math.abs(d[j]));
+    return m;
+  });
+}
+
+const fileIn = document.getElementById('file');
+let loadTarget = null;
+
+async function loadSample(file, h) {
+  if (!file || !h) return;
+  try {
+    const audio = await Tone.getContext().rawContext.decodeAudioData(await file.arrayBuffer());
+    h.buf = new Tone.ToneAudioBuffer(audio);
+    [h.grainGated, ...h.grainPool].forEach(g => { g.buffer = h.buf; });
+    h.lastGated = null;
+    h.peaks = computePeaks(audio);
+    h.name = file.name;
+  } catch (err) {
+    h.name = '(decode failed)';
+  }
+  if (view !== 'rhythm') setView('rhythm');
+  selectR('node', h);
+}
+
+function pickFile(h) { loadTarget = h; fileIn.click(); }
+
+const stretchBtn = document.getElementById('stretch');
+const updateTempoUI = () => { stretchBtn.textContent = `tempo: ${stretch}`; };
+updateTempoUI();
+
+stretchBtn.addEventListener('click', () => {
+  stretchBtn.blur();
+  stretch = STRETCH[(STRETCH.indexOf(stretch) + 1) % STRETCH.length];
+  updateTempoUI();
+});
+
+document.getElementById('addHeart').addEventListener('click', e => {
+  e.currentTarget.blur();
+  const p = freeSpot();
+  selectR('node', makeHeart(p.x, p.y));
+});
+
+fileIn.addEventListener('change', () => { loadSample(fileIn.files[0], loadTarget); fileIn.value = ''; });
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => {
+  e.preventDefault();
+  const file = e.dataTransfer.files[0];
+  if (!file) return;
+  const pt = { x: e.clientX, y: e.clientY };
+  const hitNode = view === 'rhythm' && nodeAt(pt);
+  if (hitNode) return loadSample(file, hitNode.owner);
+  const empty = hearts.find(h => !h.buf);
+  if (empty) return loadSample(file, empty);
+  const p = view === 'rhythm' ? pt : freeSpot();
+  loadSample(file, makeHeart(p.x, p.y));
+});
+
+const radius = n => n.heart ? HEART_R : NODE_R;
+const strip = () => ({ x: 14, y: H - 100, w: W - 28, h: 48 });
+const nodeAt = pt => [...graph.nodes].reverse().find(n => dist(pt, n) < radius(n) + 4);
+
+function edgeLine(e) {
+  const dx = e.b.x - e.a.x, dy = e.b.y - e.a.y, L = Math.hypot(dx, dy) || 1;
+  const ux = dx / L, uy = dy / L, ox = -uy * 5, oy = ux * 5;
+  return {
+    a: { x: e.a.x + ux * radius(e.a) + ox, y: e.a.y + uy * radius(e.a) + oy },
+    b: { x: e.b.x - ux * (radius(e.b) + 2) + ox, y: e.b.y - uy * (radius(e.b) + 2) + oy },
+    ux, uy,
+  };
+}
+
+function segDist(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy || 1;
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2));
+  return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+}
+
+const edgeAt = pt => graph.edges.find(e => { const l = edgeLine(e); return segDist(pt, l.a, l.b) < 6; });
+
+function deleteR() {
+  if (!rsel) return;
+  const it = rsel.item;
+  if (rsel.kind === 'edge') graph.edges.splice(graph.edges.indexOf(it), 1);
+  else if (it.heart) {
+    if (hearts.length < 2) return;
+    hearts.splice(hearts.indexOf(it), 1);
+    graph.nodes = graph.nodes.filter(n => n.owner !== it);
+    graph.edges = graph.edges.filter(e => e.a.owner !== it);
+    setTimeout(() => [it.grainGated, ...it.grainPool, it.vol].forEach(n => n.dispose()), 4000);
+  } else {
+    graph.nodes.splice(graph.nodes.indexOf(it), 1);
+    graph.edges = graph.edges.filter(e => e.a !== it && e.b !== it);
+    if (it.owner.cur === it) it.owner.cur = it.owner;
+  }
+  selectR(null);
+}
+
+// ---- panels ----
+const pct = v => Math.round(v * 100) + '%';
+
+function buildPanel(el, spec, target) {
+  const refresh = t => rows.forEach(show => show(t));
+  const rows = spec.flatMap(c => {
+    if (c.group) {
+      const h = document.createElement('div');
+      h.className = 'grp'; h.textContent = c.group;
+      el.append(h);
+      return [];
+    }
+    const name = document.createElement('span');
+    name.textContent = c.label;
+    if (c.button) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const btn = document.createElement('button');
+      row.append(name, btn);
+      el.append(row);
+      btn.addEventListener('click', () => {
+        btn.blur();
+        const t = target();
+        if (!t) return;
+        c.click(t);
+        refresh(t);
+      });
+      return [t => { btn.textContent = c.button(t); }];
+    }
+    const row = document.createElement('label');
+    const input = Object.assign(document.createElement('input'), { type: 'range', min: c.min, max: c.max, step: c.step });
+    const out = document.createElement('output');
+    row.append(name, input, out);
+    el.append(row);
+    input.addEventListener('input', () => {
+      const t = target();
+      if (!t) return;
+      c.set(t, +input.value);
+      out.textContent = c.fmt(+input.value);
+    });
+    return [t => { input.value = c.get(t); out.textContent = c.fmt(+input.value); }];
+  });
+  return refresh;
+}
+
+const sig = f => ({ get: p => f(p).value, set: (p, v) => f(p).rampTo(v, 0.05) });
+const FX = [
+  { group: 'chorus' },
+  { label: 'mix',   min: 0,   max: 1,   step: 0.01, fmt: pct, ...sig(p => p.chorus.wet) },
+  { label: 'depth', min: 0,   max: 1,   step: 0.01, fmt: pct, get: p => p.chorus.depth, set: (p, v) => { p.chorus.depth = v; } },
+  { label: 'rate',  min: 0.1, max: 8,   step: 0.1,  fmt: v => v.toFixed(1) + 'Hz', ...sig(p => p.chorus.frequency) },
+  { group: 'delay' },
+  { label: 'mix',   min: 0,    max: 1,   step: 0.01,  fmt: pct, ...sig(p => p.delay.wet) },
+  { label: 'time',  min: 0.05, max: 1.5, step: 0.005, fmt: v => Math.round(v * 1000) + 'ms', ...sig(p => p.delay.delayTime) },
+  { label: 'fdbk',  min: 0,    max: 0.9, step: 0.01,  fmt: pct, ...sig(p => p.delay.feedback) },
+  { group: 'channel' },
+  { label: 'vol',   min: -40, max: 6, step: 0.5,  fmt: v => v + 'dB', ...sig(p => p.channel.volume) },
+  { label: 'pan',   min: -1,  max: 1, step: 0.01, fmt: v => v.toFixed(2), ...sig(p => p.channel.pan) },
+];
+const NODE_FX = [
+  { label: 'slice', min: 1,    max: SLICES, step: 1,    fmt: v => v, get: n => n.slice + 1, set: (n, v) => { n.slice = v - 1; } },
+  { label: 'gate',  min: 0.05, max: 1,      step: 0.01, fmt: pct,    get: n => n.gate,      set: (n, v) => { n.gate = v; } },
+  { label: 'play',  button: n => n.full ? 'full slice' : 'gated', click: n => { n.full = !n.full; } },
+];
+const HEART_FX = [
+  { label: 'sample', button: h => h.name || 'load…', click: h => pickFile(h) },
+  { label: 'bars',   button: h => h.bars + (h.buf ? ` = ${sampleBpm(h).toFixed(1)}bpm` : ''), click: h => { h.bars = h.bars >= 8 ? 1 : h.bars * 2; } },
+  { label: 'vol',    min: -30, max: 6, step: 0.5, fmt: v => v + 'dB', ...sig(h => h.vol.volume) },
+  ...NODE_FX,
+];
+const EDGE_FX = [
+  { label: 'chance', min: 0, max: 1, step: 0.01, fmt: pct, get: e => e.chance, set: (e, v) => { e.chance = v; } },
+];
+
+const fxEl = document.getElementById('fx');
+const fxTitle = document.getElementById('fxTitle');
+const nodePanel = document.getElementById('nodePanel');
+const heartPanel = document.getElementById('heartPanel');
+const heartTitle = document.getElementById('heartTitle');
+const edgePanel = document.getElementById('edgePanel');
+let selected = null;
+
+const refreshFx = buildPanel(fxEl, FX, () => selected);
+const refreshNode = buildPanel(nodePanel, NODE_FX, () => rsel?.kind === 'node' && rsel.item);
+const refreshHeart = buildPanel(heartPanel, HEART_FX, () => rsel?.kind === 'node' && rsel.item);
+const refreshEdge = buildPanel(edgePanel, EDGE_FX, () => rsel?.kind === 'edge' && rsel.item);
+
+function select(p) {
+  selected = p;
+  fxEl.hidden = !p;
+  if (!p) return;
+  fxTitle.textContent = `shape ${polys.indexOf(p) + 1}`;
+  refreshFx(p);
+}
+
+function selectR(kind, item) {
+  rsel = kind ? { kind, item } : null;
+  const isHeart = kind === 'node' && item.heart;
+  nodePanel.hidden = kind !== 'node' || isHeart;
+  heartPanel.hidden = !isHeart;
+  edgePanel.hidden = kind !== 'edge';
+  if (isHeart) { heartTitle.textContent = `heart ${hearts.indexOf(item) + 1}`; refreshHeart(item); }
+  else if (kind === 'node') refreshNode(item);
+  if (kind === 'edge') refreshEdge(item);
+}
+
+// ---- views ----
+const HELP = {
+  shapes: `a minor
+click              place point
+click first point  close shape
+drag a point       move it
+enter / esc        close / cancel
+backspace          undo
+space              pause
+shift-click shape  effects
+tab                rhythm view`,
+  rhythm: `rhythm
+drag from node     grow tendril / connect
+option-drag node   move
+click node / path  edit
+click waveform     set node's slice
+backspace          delete selected
+space              pause
++ heart            new heart (own sample)
+drop on a node     load sample into its heart
+drop elsewhere     new heart with sample
+tab                shapes view`,
+};
+const helpEl = document.getElementById('help');
+const viewBtn = document.getElementById('view');
+const shapeCtl = document.getElementById('shapeCtl');
+const rhythmCtl = document.getElementById('rhythmCtl');
+
+function setView(v) {
+  view = v;
+  select(null); selectR(null); draft = []; rdrag = null; vdrag = null;
+  canvas.style.cursor = 'crosshair';
+  helpEl.textContent = HELP[v];
+  shapeCtl.hidden = v !== 'shapes';
+  rhythmCtl.hidden = v !== 'rhythm';
+  viewBtn.textContent = v === 'shapes' ? 'rhythm →' : '← shapes';
+}
+setView('shapes');
+viewBtn.addEventListener('click', () => { viewBtn.blur(); setView(view === 'shapes' ? 'rhythm' : 'shapes'); });
+
+// ---- input ----
+const start = document.getElementById('start');
+start.addEventListener('click', async () => {
+  await Tone.start();
+  Tone.Transport.start();
+  audioReady = true;
+  start.remove();
+});
+
+canvas.addEventListener('mousemove', e => {
+  mouse = { x: e.clientX, y: e.clientY };
+  if (rdrag?.move) { rdrag.move.x = mouse.x + rdrag.dx; rdrag.move.y = mouse.y + rdrag.dy; }
+  if (vdrag) {
+    if (!vdrag.moved && dist(mouse, vdrag.start) > 3) vdrag.moved = true;
+    if (vdrag.moved) { vdrag.p.pts[vdrag.i] = { x: mouse.x, y: snapY(mouse.y) }; rebuild(vdrag.p); }
+  }
+  if (view === 'shapes') canvas.style.cursor = vdrag?.moved ? 'grabbing' : vertexAt(mouse) ? 'grab' : 'crosshair';
+});
+
+function vertexAt(pt) {
+  for (let k = polys.length - 1; k >= 0; k--) {
+    const i = polys[k].pts.findIndex(v => dist(v, pt) < 7);
+    if (i >= 0) return { p: polys[k], i };
+  }
+  return null;
+}
+canvas.addEventListener('mouseleave', () => { mouse = null; });
+
+canvas.addEventListener('click', e => {
+  if (!audioReady || view !== 'shapes') return;
+  if (suppressClick) { suppressClick = false; return; }
+  const raw = { x: e.clientX, y: e.clientY };
+  if (e.shiftKey) return select([...polys].reverse().find(q => inside(raw, q.pts)) || null);
+  if (draft.length >= 3 && dist(raw, draft[0]) < 12) return closeDraft();
+  const p = { x: raw.x, y: snapY(raw.y) };
+  if (draft.length && dist(p, draft[draft.length - 1]) < 4) return;
+  draft.push(p);
+});
+
+canvas.addEventListener('mousedown', e => {
+  if (!audioReady) return;
+  const pt = { x: e.clientX, y: e.clientY };
+  if (view === 'shapes') {
+    const v = !e.shiftKey && vertexAt(pt);
+    if (v) vdrag = { ...v, start: pt, moved: false };
+    return;
+  }
+  const s = strip();
+  if ((activeHeart() || hearts[0]).buf && pt.x >= s.x && pt.x <= s.x + s.w && pt.y >= s.y && pt.y <= s.y + s.h) {
+    if (rsel?.kind === 'node') {
+      rsel.item.slice = Math.min(SLICES - 1, Math.floor((pt.x - s.x) / s.w * SLICES));
+      selectR('node', rsel.item);
+    }
+    return;
+  }
+  const n = nodeAt(pt);
+  if (n) {
+    selectR('node', n);
+    rdrag = e.altKey ? { move: n, dx: n.x - pt.x, dy: n.y - pt.y } : { from: n, start: pt };
+    return;
+  }
+  const ed = edgeAt(pt);
+  selectR(ed ? 'edge' : null, ed);
+});
+
+addEventListener('mouseup', e => {
+  if (vdrag?.moved) suppressClick = true;
+  vdrag = null;
+  const d = rdrag;
+  rdrag = null;
+  if (!d?.from) return;
+  const pt = { x: e.clientX, y: e.clientY };
+  if (dist(pt, d.start) < 8) return;
+  const hitNode = nodeAt(pt);
+  if (hitNode === d.from || (hitNode && hitNode.owner !== d.from.owner)) return;
+  const target = hitNode || { x: pt.x, y: pt.y, slice: (d.from.slice + 1) % SLICES, gate: 1, full: false, owner: d.from.owner };
+  if (!hitNode) graph.nodes.push(target);
+  let edge = graph.edges.find(x => x.a === d.from && x.b === target);
+  if (!edge) { edge = { a: d.from, b: target, chance: 1 }; graph.edges.push(edge); }
+  if (hitNode) selectR('edge', edge); else selectR('node', target);
+});
+
+function closeDraft() {
+  if (draft.length < 3) return;
+  polys.push(makePoly(draft));
+  draft = [];
+}
+
+function removePoly(p) {
+  if (p === selected) select(null);
+  p.synth.releaseAll();
+  setTimeout(() => [p.synth, p.chorus, p.delay, p.channel].forEach(n => n.dispose()), 8000);
+}
+
+addEventListener('keydown', e => {
+  if (e.key === 'Tab') { e.preventDefault(); setView(view === 'shapes' ? 'rhythm' : 'shapes'); }
+  else if (e.key === ' ') {
+    e.preventDefault();
+    paused = !paused;
+    if (audioReady) paused ? Tone.Transport.pause() : Tone.Transport.start();
+  }
+  else if (view === 'rhythm') {
+    if (e.key === 'Escape') selectR(null);
+    else if (e.key === 'Backspace') { e.preventDefault(); deleteR(); }
+  }
+  else if (e.key === 'Escape') { if (draft.length) draft = []; else select(null); }
+  else if (e.key === 'Enter') closeDraft();
+  else if (e.key === 'Backspace') { e.preventDefault(); if (draft.length) draft.pop(); else if (polys.length) removePoly(polys.pop()); }
+});
+
+document.getElementById('clear').addEventListener('click', () => { polys.splice(0).forEach(removePoly); draft = []; });
+document.getElementById('bpm').addEventListener('input', e => {
+  Tone.Transport.bpm.value = +e.target.value;
+  document.getElementById('bpmOut').textContent = e.target.value;
+});
+document.getElementById('rvol').addEventListener('input', e => { rhythmVol.volume.rampTo(+e.target.value, 0.05); });
+
+// ---- draw: shapes ----
+function draw(now) {
+  ctx.clearRect(0, 0, W, H);
+
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.font = '9px ui-monospace, Menlo, monospace';
+  for (let i = 0; i < RANGE; i++) {
+    const y = H * (1 - i / RANGE);
+    if (i > 0) { ctx.strokeStyle = i % 7 === 0 ? '#e4e4e4' : '#f2f2f2'; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+    ctx.fillStyle = i % 7 === 0 ? '#bbb' : '#ddd';
+    ctx.fillText(NOTES[i], W - 10, H * (1 - (i + 0.5) / RANGE));
+  }
+
+  ctx.lineJoin = 'round';
+  polys.forEach(p => {
+    const sel = p === selected;
+    ctx.beginPath();
+    p.pts.forEach((v, i) => i ? ctx.lineTo(v.x, v.y) : ctx.moveTo(v.x, v.y));
+    ctx.closePath();
+    ctx.fillStyle = sel ? 'rgba(0,0,0,0.09)' : 'rgba(0,0,0,0.035)'; ctx.fill();
+    ctx.lineWidth = sel ? 2 : 1;
+    ctx.strokeStyle = '#000'; ctx.stroke();
+    ctx.fillStyle = '#000';
+    p.pts.forEach(v => { ctx.beginPath(); ctx.arc(v.x, v.y, 2.5, 0, Math.PI * 2); ctx.fill(); });
+  });
+
+  ctx.textAlign = 'center'; ctx.fillStyle = '#999';
+  polys.forEach(p => p.pts.forEach((v, i) => beatLabel(v, p.pts[(i + 1) % p.pts.length], p.beats[i])));
+  draft.forEach((v, i) => i && beatLabel(draft[i - 1], v, beatsOf(dist(draft[i - 1], v))));
+
+  ctx.lineWidth = 1;
+  if (draft.length) {
+    ctx.strokeStyle = '#000';
+    ctx.beginPath();
+    draft.forEach((v, i) => i ? ctx.lineTo(v.x, v.y) : ctx.moveTo(v.x, v.y));
+    ctx.stroke();
+    if (mouse) {
+      const near = draft.length >= 3 && dist(mouse, draft[0]) < 12;
+      const target = near ? draft[0] : { x: mouse.x, y: snapY(mouse.y) };
+      const lastPt = draft[draft.length - 1];
+      ctx.setLineDash([3, 4]); ctx.strokeStyle = '#999';
+      ctx.beginPath(); ctx.moveTo(lastPt.x, lastPt.y); ctx.lineTo(target.x, target.y); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#999';
+      beatLabel(lastPt, target, beatsOf(dist(lastPt, target)));
+      if (near) { ctx.strokeStyle = '#000'; ctx.beginPath(); ctx.arc(draft[0].x, draft[0].y, 7, 0, Math.PI * 2); ctx.stroke(); }
+      else { ctx.strokeStyle = '#999'; ctx.beginPath(); ctx.arc(target.x, target.y, 2.5, 0, Math.PI * 2); ctx.stroke(); }
+    }
+    ctx.fillStyle = '#000';
+    draft.forEach(v => { ctx.beginPath(); ctx.arc(v.x, v.y, 2.5, 0, Math.PI * 2); ctx.fill(); });
+  }
+
+  pulses.forEach(q => {
+    const life = q.kind === 'note' ? 900 : 450;
+    const a = (now - q.t) / life;
+    const r = q.kind === 'note' ? 4 + a * 26 : 2 + a * 12;
+    ctx.strokeStyle = `rgba(0,0,0,${(1 - a) * 0.5})`;
+    ctx.beginPath(); ctx.arc(q.x, q.y, r, 0, Math.PI * 2); ctx.stroke();
+  });
+
+  polys.forEach(p => {
+    const h = pointAt(p, heardBeats() - p.startBeat);
+    ctx.beginPath(); ctx.arc(h.x, h.y, 4, 0, Math.PI * 2);
+    ctx.fillStyle = '#fff'; ctx.fill();
+    ctx.beginPath(); ctx.arc(h.x, h.y, 3, 0, Math.PI * 2);
+    ctx.fillStyle = '#000'; ctx.fill();
+  });
+}
+
+function beatLabel(a, b, n) {
+  const dx = b.x - a.x, dy = b.y - a.y, L = Math.hypot(dx, dy) || 1;
+  ctx.fillText(n, (a.x + b.x) / 2 - dy / L * 10, (a.y + b.y) / 2 + dx / L * 10);
+}
+
+// ---- draw: rhythm ----
+function drawRhythm(now) {
+  ctx.clearRect(0, 0, W, H);
+  ctx.lineJoin = 'round';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = '10px ui-monospace, Menlo, monospace';
+
+  const act = hearts.length > 1 ? activeHeart() : null;
+  const dim = n => { ctx.globalAlpha = act && n.owner !== act ? 0.3 : 1; };
+
+  graph.edges.forEach(e => {
+    dim(e.a);
+    const l = edgeLine(e);
+    const col = `rgba(0,0,0,${0.2 + 0.8 * e.chance})`;
+    ctx.strokeStyle = col; ctx.fillStyle = col;
+    ctx.lineWidth = rsel?.item === e ? 2 : 1;
+    ctx.beginPath(); ctx.moveTo(l.a.x, l.a.y); ctx.lineTo(l.b.x, l.b.y); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(l.b.x, l.b.y);
+    ctx.lineTo(l.b.x - l.ux * 7 - l.uy * 3.5, l.b.y - l.uy * 7 + l.ux * 3.5);
+    ctx.lineTo(l.b.x - l.ux * 7 + l.uy * 3.5, l.b.y - l.uy * 7 - l.ux * 3.5);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#999';
+    ctx.fillText(pct(e.chance), (l.a.x + l.b.x) / 2 - l.uy * 10, (l.a.y + l.b.y) / 2 + l.ux * 10);
+  });
+  ctx.globalAlpha = 1;
+
+  ctx.lineWidth = 1;
+  if (rdrag?.from && mouse) {
+    ctx.setLineDash([3, 4]); ctx.strokeStyle = '#999';
+    ctx.beginPath(); ctx.moveTo(rdrag.from.x, rdrag.from.y); ctx.lineTo(mouse.x, mouse.y); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  rpulses.forEach(q => {
+    dim(q.n);
+    const a = (now - q.t) / 500;
+    ctx.strokeStyle = `rgba(0,0,0,${(1 - a) * 0.5})`;
+    ctx.beginPath(); ctx.arc(q.n.x, q.n.y, radius(q.n) + 2 + a * 16, 0, Math.PI * 2); ctx.stroke();
+  });
+
+  graph.nodes.forEach(n => {
+    dim(n);
+    const r = radius(n), on = n === n.owner.playing;
+    ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = on ? '#000' : '#fff'; ctx.fill();
+    ctx.lineWidth = rsel?.item === n ? 2 : 1;
+    ctx.strokeStyle = '#000'; ctx.stroke();
+    ctx.lineWidth = 1;
+    if (n.full) {
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath(); ctx.arc(n.x, n.y, r + (n.heart ? 8 : 4), 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    if (n.heart) {
+      ctx.beginPath(); ctx.arc(n.x, n.y, r + 4, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = '#999';
+      ctx.fillText(hearts.length > 1 ? `heart ${hearts.indexOf(n) + 1}` : 'heart', n.x, n.y + r + 16);
+    }
+    ctx.fillStyle = on ? '#fff' : '#000';
+    ctx.fillText(n.slice + 1, n.x, n.y);
+  });
+  ctx.globalAlpha = 1;
+
+  const s = strip();
+  const h = act || activeHeart() || hearts[0];
+  ctx.textAlign = 'left'; ctx.fillStyle = '#999';
+  ctx.fillText(`heart ${hearts.indexOf(h) + 1}${h.name ? ' · ' + h.name : ''}`, s.x, s.y - 24);
+  if (!h.buf) {
+    ctx.fillStyle = '#bbb';
+    ctx.fillText('select a heart and load a sample, or drop one here', s.x, s.y + s.h / 2);
+    return;
+  }
+  ctx.textAlign = 'center';
+  const sw = s.w / SLICES;
+  const mark = (i, c) => { ctx.fillStyle = c; ctx.fillRect(s.x + i * sw, s.y, sw, s.h); };
+  if (rsel?.kind === 'node') mark(rsel.item.slice, 'rgba(0,0,0,0.06)');
+  if (h.playing) mark(h.playing.slice, 'rgba(0,0,0,0.12)');
+  ctx.fillStyle = '#000';
+  const pw = s.w / h.peaks.length;
+  h.peaks.forEach((p, i) => { const ph = Math.max(1, p * s.h); ctx.fillRect(s.x + i * pw, s.y + (s.h - ph) / 2, Math.max(1, pw), ph); });
+  ctx.strokeStyle = '#ccc'; ctx.font = '9px ui-monospace, Menlo, monospace';
+  for (let i = 0; i < SLICES; i++) {
+    const x = s.x + i * sw;
+    if (i) { ctx.beginPath(); ctx.moveTo(x, s.y); ctx.lineTo(x, s.y + s.h); ctx.stroke(); }
+    ctx.fillStyle = '#999'; ctx.fillText(i + 1, x + sw / 2, s.y - 8);
+  }
+}
+
+function frame(now) {
+  if (!paused && audioReady) polys.forEach(p => advance(p, now));
+  pulses = pulses.filter(q => now - q.t < (q.kind === 'note' ? 900 : 450));
+  rpulses = rpulses.filter(q => now - q.t < 500);
+  view === 'rhythm' ? drawRhythm(now) : draw(now);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
