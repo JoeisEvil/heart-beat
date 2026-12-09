@@ -1,4 +1,4 @@
-# Heart Beat
+# Heart Breaker
 
 A single-file sample sequencer. Each **heart** owns a sample and grows a circuit of nodes; walkers step through the circuits every 16th note, playing slices and following paths by chance.
 
