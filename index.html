@@ -23,6 +23,11 @@
   .panel output { text-align: right; color: #000; }
   .panel .row { display: contents; }
   .panel button { grid-column: span 2; text-align: left; font: inherit; background: none; border: 0; padding: 0; color: #000; cursor: pointer; text-decoration: underline; }
+  #takes { position: fixed; bottom: 34px; left: 14px; right: 14px; display: flex; gap: 28px; color: #999; overflow-x: auto; white-space: pre; }
+  #takes div { display: flex; gap: 10px; }
+  #takes button, #takes a { font: inherit; background: none; border: 0; padding: 0; color: #999; cursor: pointer; text-decoration: none; }
+  #takes button:hover, #takes a:hover { color: #000; }
+  #rec.on { color: #e00; }
   #start { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #fff; cursor: pointer; }
 </style>
 </head>
@@ -40,7 +45,9 @@
     <button id="stretch"></button>
     <input id="file" type="file" accept="audio/*" hidden>
   </span>
+  <button id="rec">● rec</button>
 </div>
+<div id="takes"></div>
 <div id="start">click to begin</div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
@@ -83,11 +90,11 @@ let rsel = null, rdrag = null;
 function makeHeart(x, y) {
   const vol = new Tone.Volume(0).connect(rhythmVol);
   const h = {
-    x, y, slice: 0, gate: 1, full: false, heart: true,
+    x, y, slice: 0, gate: 1, hold: true, heart: true,
     buf: null, peaks: [], name: '', bars: 1, vol,
     grainGated: new Tone.GrainPlayer(GRAIN).connect(vol),
     grainPool: Array.from({ length: 6 }, () => new Tone.GrainPlayer(GRAIN).connect(vol)),
-    grainNext: 0, lastGated: null, playing: null,
+    grainNext: 0, lastGated: null, playing: null, wait: 0,
   };
   h.owner = h;
   h.cur = h;
@@ -100,33 +107,41 @@ makeHeart(W / 2, H * 0.42);
 const freeSpot = () => ({ x: W * (0.2 + 0.6 * Math.random()), y: H * (0.15 + 0.5 * Math.random()) });
 const activeHeart = () => rsel ? (rsel.kind === 'edge' ? rsel.item.a.owner : rsel.item.owner) : null;
 
+const gateOf = n => n.gate ?? n.owner.gate;
+const holdOf = n => n.hold ?? n.owner.hold;
+
 function playSlice(h, n, time) {
   const len = h.buf.duration / SLICES;
   const rate = tempoRate(h);
-  const wall = len / rate * (n.full ? 1 : n.gate);
+  const g = gateOf(n), full = g >= 1;
+  const step = Tone.Time('16n').toSeconds();
+  const wall = holdOf(n) ? len / rate * g : Math.min(len / rate * g, step);
   const offset = n.slice * len;
   if (stretch === 'grain') {
-    const gp = n.full ? h.grainPool[h.grainNext++ % h.grainPool.length] : h.grainGated;
+    const gp = full ? h.grainPool[h.grainNext++ % h.grainPool.length] : h.grainGated;
     gp.playbackRate = rate;
     gp.start(time, offset, wall);
-    return;
+    return wall;
   }
   const src = new Tone.ToneBufferSource({ url: h.buf, playbackRate: rate, fadeIn: 0.003, fadeOut: 0.008 }).connect(h.vol);
   src.onended = () => { if (h.lastGated === src) h.lastGated = null; src.dispose(); };
   src.start(time, offset);
   src.stop(time + wall);
   src.endAt = time + wall;
-  if (!n.full) {
+  if (!full) {
     if (h.lastGated && h.lastGated.endAt > time) h.lastGated.stop(time);
     h.lastGated = src;
   }
+  return wall;
 }
 
 Tone.Transport.bpm.value = 92;
 Tone.Transport.scheduleRepeat(time => {
   hearts.forEach(h => {
+    if (h.wait > 0) { h.wait--; return; }
     const n = h.cur;
-    if (h.buf) playSlice(h, n, time);
+    const wall = h.buf ? playSlice(h, n, time) : 0;
+    if (holdOf(n)) h.wait = Math.max(1, Math.ceil(wall / Tone.Time('16n').toSeconds() - 0.001)) - 1;
     Tone.Draw.schedule(() => { h.playing = n; rpulses.push({ n, t: performance.now() }); }, time);
     const out = graph.edges.filter(e => e.a === n && Math.random() < e.chance);
     h.cur = out.length ? out[Math.floor(Math.random() * out.length)].b : h;
@@ -270,7 +285,7 @@ function buildPanel(el, spec, target) {
       const t = target();
       if (!t) return;
       c.set(t, +input.value);
-      out.textContent = c.fmt(+input.value);
+      refresh(t);
     });
     return [t => { input.value = c.get(t); out.textContent = c.fmt(+input.value); }];
   });
@@ -280,14 +295,17 @@ function buildPanel(el, spec, target) {
 const sig = f => ({ get: p => f(p).value, set: (p, v) => f(p).rampTo(v, 0.05) });
 const NODE_FX = [
   { label: 'slice', min: 1,    max: SLICES, step: 1,    fmt: v => v, get: n => n.slice + 1, set: (n, v) => { n.slice = v - 1; } },
-  { label: 'gate',  min: 0.05, max: 1,      step: 0.01, fmt: pct,    get: n => n.gate,      set: (n, v) => { n.gate = v; } },
-  { label: 'play',  button: n => n.full ? 'full slice' : 'gated', click: n => { n.full = !n.full; } },
+  { label: 'gate',  min: 0.05, max: 1,      step: 0.01, fmt: pct,    get: gateOf,           set: (n, v) => { n.gate = v; } },
+  { label: 'gate from', button: n => n.gate == null ? 'heart' : 'own · reset', click: n => { n.gate = null; } },
+  { label: 'play', button: n => n.hold == null ? `heart · ${n.owner.hold ? 'full' : 'step'}` : n.hold ? 'full' : 'step', click: n => { n.hold = n.hold == null ? !n.owner.hold : null; } },
 ];
 const HEART_FX = [
   { label: 'sample', button: h => h.name || 'load…', click: h => pickFile(h) },
   { label: 'bars',   button: h => h.bars + (h.buf ? ` = ${sampleBpm(h).toFixed(1)}bpm` : ''), click: h => { h.bars = h.bars >= 8 ? 1 : h.bars * 2; } },
   { label: 'vol',    min: -30, max: 6, step: 0.5, fmt: v => v + 'dB', ...sig(h => h.vol.volume) },
-  ...NODE_FX,
+  NODE_FX[0],
+  { label: 'play (all)', button: h => h.hold ? 'full slice' : 'step', click: h => { h.hold = !h.hold; } },
+  { label: 'gate (all)', min: 0.05, max: 1, step: 0.01, fmt: pct, get: h => h.gate, set: (h, v) => { h.gate = v; } },
 ];
 const EDGE_FX = [
   { label: 'chance', min: 0, max: 1, step: 0.01, fmt: pct, get: e => e.chance, set: (e, v) => { e.chance = v; } },
@@ -320,6 +338,7 @@ click node / path  edit
 click waveform     set node's slice
 backspace          delete selected
 space              pause
+r                  record / stop (wav)
 + heart            new heart (own sample)
 drop on a node     load sample into its heart
 drop elsewhere     new heart with sample`;
@@ -328,6 +347,8 @@ drop elsewhere     new heart with sample`;
 const start = document.getElementById('start');
 start.addEventListener('click', async () => {
   await Tone.start();
+  try { await initRecorder(); }
+  catch (err) { console.warn('recorder unavailable (serve over http to enable):', err); recBtn.disabled = true; }
   Tone.Transport.start();
   audioReady = true;
   start.remove();
@@ -369,7 +390,7 @@ addEventListener('mouseup', e => {
   if (dist(pt, d.start) < 8) return;
   const hitNode = nodeAt(pt);
   if (hitNode === d.from || (hitNode && hitNode.owner !== d.from.owner)) return;
-  const target = hitNode || { x: pt.x, y: pt.y, slice: (d.from.slice + 1) % SLICES, gate: 1, full: false, owner: d.from.owner };
+  const target = hitNode || { x: pt.x, y: pt.y, slice: (d.from.slice + 1) % SLICES, gate: null, owner: d.from.owner };
   if (!hitNode) graph.nodes.push(target);
   let edge = graph.edges.find(x => x.a === d.from && x.b === target);
   if (!edge) { edge = { a: d.from, b: target, chance: 1 }; graph.edges.push(edge); }
@@ -382,6 +403,7 @@ addEventListener('keydown', e => {
     paused = !paused;
     if (audioReady) paused ? Tone.Transport.pause() : Tone.Transport.start();
   }
+  else if (e.key === 'r' && !e.metaKey && !e.ctrlKey) toggleRec();
   else if (e.key === 'Escape') selectR(null);
   else if (e.key === 'Backspace') { e.preventDefault(); deleteR(); }
 });
@@ -391,6 +413,115 @@ document.getElementById('bpm').addEventListener('input', e => {
   document.getElementById('bpmOut').textContent = e.target.value;
 });
 document.getElementById('rvol').addEventListener('input', e => { rhythmVol.volume.rampTo(+e.target.value, 0.05); });
+
+// ---- recording ----
+const CAPTURE = `class Capture extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.at = Infinity;
+    this.on = false;
+    this.port.onmessage = e => {
+      if (e.data === 'stop') { this.on = false; this.at = Infinity; this.port.postMessage('done'); }
+      else this.at = e.data;
+    };
+  }
+  process([input]) {
+    if (!this.on && currentTime >= this.at) this.on = true;
+    if (this.on) {
+      const l = input[0] || new Float32Array(128);
+      this.port.postMessage([l.slice(), (input[1] || l).slice()]);
+    }
+    return true;
+  }
+}
+registerProcessor('capture', Capture);`;
+
+const recBtn = document.getElementById('rec');
+const takesEl = document.getElementById('takes');
+let capture = null, rec = null, takeCount = 0;
+
+async function initRecorder() {
+  const tctx = Tone.getContext();
+  await tctx.addAudioWorkletModule(URL.createObjectURL(new Blob([CAPTURE], { type: 'text/javascript' })), 'capture');
+  capture = tctx.createAudioWorkletNode('capture', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit' });
+  master.connect(capture);
+  Tone.connect(capture, new Tone.Gain(0).toDestination());
+  capture.port.onmessage = e => {
+    if (!rec) return;
+    if (e.data === 'done') finishTake();
+    else rec.chunks.push(e.data);
+  };
+}
+
+function toggleRec() {
+  if (!capture) return;
+  if (rec && !rec.stopping) {
+    rec.stopping = true;
+    capture.port.postMessage('stop');
+    clearInterval(rec.timer);
+    recBtn.textContent = '● rec';
+    recBtn.classList.remove('on');
+    return;
+  }
+  if (rec) return;
+  const running = Tone.Transport.state === 'started';
+  const at = running ? Tone.Transport.nextSubdivision('1m') : Tone.now();
+  rec = { chunks: [], at, stopping: false };
+  capture.port.postMessage(at);
+  recBtn.classList.add('on');
+  const tick = () => {
+    const t = Tone.now() - at;
+    recBtn.textContent = t < 0 ? '● waiting for bar' : `■ stop ${fmtTime(t)}`;
+  };
+  tick();
+  rec.timer = setInterval(tick, 200);
+}
+
+function finishTake() {
+  const { chunks } = rec;
+  rec = null;
+  if (!chunks.length) return;
+  const blob = encodeWav(chunks, Tone.getContext().sampleRate);
+  const len = chunks.reduce((n, [l]) => n + l.length, 0) / Tone.getContext().sampleRate;
+  const url = URL.createObjectURL(blob);
+  const n = ++takeCount;
+  const audio = new Audio(url);
+  const row = document.createElement('div');
+  const play = document.createElement('button');
+  const dl = document.createElement('a');
+  play.textContent = '▶';
+  play.onclick = () => audio.paused ? (audio.currentTime = 0, audio.play()) : audio.pause();
+  audio.onplay = () => { play.textContent = '■'; };
+  audio.onpause = audio.onended = () => { play.textContent = '▶'; };
+  dl.href = url;
+  dl.download = `heart-breaker-take-${n}.wav`;
+  dl.textContent = 'wav';
+  row.append(`take ${n}  ${fmtTime(len)}`, play, dl);
+  takesEl.append(row);
+}
+
+const fmtTime = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+
+function encodeWav(chunks, rate) {
+  const frames = chunks.reduce((n, [l]) => n + l.length, 0);
+  const buf = new ArrayBuffer(44 + frames * 6);
+  const v = new DataView(buf);
+  const str = (o, x) => [...x].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF'); v.setUint32(4, 36 + frames * 6, true); str(8, 'WAVE');
+  str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 2, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 6, true); v.setUint16(32, 6, true); v.setUint16(34, 24, true);
+  str(36, 'data'); v.setUint32(40, frames * 6, true);
+  let o = 44;
+  const put = x => {
+    const i = Math.round(Math.max(-1, Math.min(1, x)) * 8388607);
+    v.setUint8(o, i & 255); v.setUint8(o + 1, (i >> 8) & 255); v.setUint8(o + 2, (i >> 16) & 255);
+    o += 3;
+  };
+  chunks.forEach(([l, r]) => { for (let i = 0; i < l.length; i++) { put(l[i]); put(r[i]); } });
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+recBtn.addEventListener('click', toggleRec);
 
 // ---- draw: rhythm ----
 function drawRhythm(now) {
@@ -440,7 +571,7 @@ function drawRhythm(now) {
     ctx.lineWidth = rsel?.item === n ? 2 : 1;
     ctx.strokeStyle = '#000'; ctx.stroke();
     ctx.lineWidth = 1;
-    if (n.full) {
+    if (!n.heart && (n.gate != null || n.hold != null)) {
       ctx.setLineDash([2, 3]);
       ctx.beginPath(); ctx.arc(n.x, n.y, r + (n.heart ? 8 : 4), 0, Math.PI * 2); ctx.stroke();
       ctx.setLineDash([]);
